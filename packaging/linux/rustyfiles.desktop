@@ -11,3 +11,9 @@ MimeType=inode/directory;
 Keywords=file;manager;explorer;files;
 StartupNotify=true
 StartupWMClass=com.rustyfiles.linux
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=/usr/bin/rustyfiles --new-window
+Icon=rustyfiles

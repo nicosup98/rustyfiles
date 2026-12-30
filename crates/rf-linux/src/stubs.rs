@@ -247,19 +247,29 @@ pub mod ctxmenu {
     pub fn readable_label(label: &str) -> &str {
         label
     }
-    pub fn build(_owner: isize, _target: &ShellTarget, _extended: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
-        Ok((0, Vec::new()))
+    pub fn build(_owner: isize, target: &ShellTarget, _extended: bool) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+        let paths = match target {
+            ShellTarget::Items(p) => p.as_slice(),
+            ShellTarget::One(p) => std::slice::from_ref(p),
+            ShellTarget::Background(dir) | ShellTarget::Desktop(dir) => std::slice::from_ref(dir),
+        };
+        Ok(crate::kio_servicemenus::build_for_paths(paths))
     }
-    pub fn build_deferring(_owner: isize, _target: &ShellTarget) -> anyhow::Result<(u64, Vec<ShellItem>)> {
-        Ok((0, Vec::new()))
+    pub fn build_deferring(owner: isize, target: &ShellTarget) -> anyhow::Result<(u64, Vec<ShellItem>)> {
+        build(owner, target, false)
     }
     pub fn fill_deferred(_session: u64) -> anyhow::Result<Vec<(u8, Vec<ShellItem>)>> {
         Ok(Vec::new())
     }
-    pub fn invoke(_owner: isize, _session: u64, _id: u32, _screen: (i32, i32)) -> anyhow::Result<MenuOutcome> {
-        Ok(MenuOutcome::Dismissed)
+    pub fn invoke(_owner: isize, session: u64, id: u32, _screen: (i32, i32)) -> anyhow::Result<MenuOutcome> {
+        match crate::kio_servicemenus::invoke(session, id)? {
+            Some(action_id) => Ok(MenuOutcome::Invoked(action_id)),
+            None => Ok(MenuOutcome::Dismissed),
+        }
     }
-    pub fn release(_session: u64) {}
+    pub fn release(session: u64) {
+        crate::kio_servicemenus::release(session);
+    }
     pub fn invoke_verb(_owner: isize, _target: &ShellTarget, _verb: &str, _screen: (i32, i32)) -> anyhow::Result<()> {
         Ok(())
     }
@@ -983,7 +993,9 @@ pub mod syncstatus {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    pub fn read(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, rf_core::syncstate::SyncStatus)> { Vec::new() }
+    pub fn read(dir: &Path, names: Vec<String>, cancel: Arc<AtomicBool>) -> Vec<(String, rf_core::syncstate::SyncStatus)> {
+        crate::syncstatus_linux::read(dir, names, cancel)
+    }
 }
 
 pub mod pkgverbs {
@@ -1470,7 +1482,12 @@ pub mod syncroots {
         pub fn shell_item(&self) -> Option<String> { None }
     }
     pub fn list() -> Vec<SyncRoot> { Vec::new() }
-    pub fn pinned_folders() -> Vec<SyncRoot> { Vec::new() }
+    pub fn pinned_folders() -> Vec<SyncRoot> {
+        crate::places_xbel::load()
+            .into_iter()
+            .map(|p| SyncRoot { id: p.path.to_string_lossy().into_owned(), name: p.title, path: p.path })
+            .collect()
+    }
     pub fn without_root_items(pinned: Vec<SyncRoot>, roots: &[SyncRoot]) -> Vec<SyncRoot> {
         pinned.into_iter().filter(|p| !roots.iter().any(|r| r.path == p.path)).collect()
     }

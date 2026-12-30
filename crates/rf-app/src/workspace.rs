@@ -2988,6 +2988,10 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::downloads_view::open_window(cx);
         return RouteStep::Done(true);
     }
+    if msg.trim() == crate::klipper_panel::LAUNCH_ARG {
+        crate::klipper_panel::open_window(cx);
+        return RouteStep::Done(true);
+    }
     if msg.trim() == crate::quick_search::LAUNCH_ARG {
         crate::quick_search::toggle(cx);
         return RouteStep::Done(true);

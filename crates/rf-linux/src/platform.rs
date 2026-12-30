@@ -670,9 +670,10 @@ pub mod clipboard {
         Text(String),
     }
 
-    // The files copied or cut are kept in this process, so Copy, Cut and Paste work between rustyfiles' own folders, tabs and
-    // windows. They are not on the desktop's clipboard yet: rf-gpui's Linux clipboard holds text and pictures only (no
-    // text/uri-list), so another program does not see them, nor do they see its files.
+    // Copied or cut files are kept in this process so RustyFiles keeps instant menu state
+    // (`has_files`, `can_paste`) without blocking the UI thread, and are also bridged to the
+    // desktop clipboard via `wl-copy`/`wl-paste` (Wayland) or `xclip` (X11) using standard
+    // `text/uri-list`, `application/x-kde-cutselection`, and `x-special/gnome-copied-files`.
     static FILES: std::sync::Mutex<Option<(Vec<PathBuf>, Transfer)>> = std::sync::Mutex::new(None);
     static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -680,22 +681,198 @@ pub mod clipboard {
         FILES.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(crate) fn path_to_file_uri(path: &std::path::Path) -> String {
+        let mut out = String::from("file://");
+        for &b in path.as_os_str().as_encoded_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                let hex = b"0123456789ABCDEF";
+                out.push(hex[(b >> 4) as usize] as char);
+                out.push(hex[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn format_uri_list(paths: &[PathBuf]) -> String {
+        let mut out = String::new();
+        for p in paths {
+            out.push_str(&path_to_file_uri(p));
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    pub(crate) fn format_gnome_copied_files(paths: &[PathBuf], kind: Transfer) -> String {
+        let action = if kind == Transfer::Move { "cut" } else { "copy" };
+        let mut out = String::from(action);
+        for p in paths {
+            out.push('\n');
+            out.push_str(&path_to_file_uri(p));
+        }
+        out
+    }
+
+    pub(crate) fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
+        raw.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(crate::recent::file_uri_path)
+            .collect()
+    }
+
+    pub(crate) fn parse_gnome_copied_files(raw: &str) -> Option<(Vec<PathBuf>, Transfer)> {
+        let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+        let kind = match lines.next()? {
+            "copy" => Transfer::Copy,
+            "cut" => Transfer::Move,
+            _ => return None,
+        };
+        let paths: Vec<PathBuf> = lines.filter_map(crate::recent::file_uri_path).collect();
+        (!paths.is_empty()).then_some((paths, kind))
+    }
+
+    fn on_wayland() -> bool {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+
+    fn write_clipboard_bytes(mime: &str, data: &[u8]) {
+        if cfg!(test) {
+            return;
+        }
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut cmd = if on_wayland() && crate::on_path("wl-copy") {
+            let mut c = Command::new("wl-copy");
+            c.args(["--type", mime]);
+            c
+        } else if crate::on_path("xclip") {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", mime, "-in"]);
+            c
+        } else {
+            return;
+        };
+        if let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(data);
+            }
+            // wl-copy / xclip daemonize to serve paste requests; reap on a detached thread.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    fn clear_desktop_clipboard() {
+        if cfg!(test) {
+            return;
+        }
+        use std::process::{Command, Stdio};
+        if on_wayland() && crate::on_path("wl-copy") {
+            let _ = Command::new("wl-copy").arg("--clear").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+
+    fn read_clipboard_type(mime: &str) -> Option<String> {
+        use std::process::{Command, Stdio};
+        let out = if on_wayland() && crate::on_path("wl-paste") {
+            Command::new("wl-paste")
+                .args(["--no-newline", "--type", mime])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?
+        } else if crate::on_path("xclip") {
+            Command::new("xclip")
+                .args(["-selection", "clipboard", "-t", mime, "-out"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?
+        } else {
+            return None;
+        };
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn desktop_clipboard_types() -> Option<String> {
+        use std::process::{Command, Stdio};
+        let out = if on_wayland() && crate::on_path("wl-paste") {
+            Command::new("wl-paste")
+                .arg("--list-types")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?
+        } else if crate::on_path("xclip") {
+            Command::new("xclip")
+                .args(["-selection", "clipboard", "-t", "TARGETS", "-out"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?
+        } else {
+            return None;
+        };
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn read_desktop_files() -> Option<(Vec<PathBuf>, Transfer)> {
+        if cfg!(test) {
+            return None;
+        }
+        let types = desktop_clipboard_types()?;
+        let has = |m: &str| types.lines().any(|t| t.trim() == m);
+        if has("x-special/gnome-copied-files")
+            && let Some(raw) = read_clipboard_type("x-special/gnome-copied-files")
+            && let Some(parsed) = parse_gnome_copied_files(&raw)
+        {
+            return Some(parsed);
+        }
+        if has("text/uri-list")
+            && let Some(raw) = read_clipboard_type("text/uri-list")
+        {
+            let paths = parse_uri_list(&raw);
+            if !paths.is_empty() {
+                let is_cut = has("application/x-kde-cutselection")
+                    && read_clipboard_type("application/x-kde-cutselection").is_some_and(|s| s.trim() == "1");
+                let kind = if is_cut { Transfer::Move } else { Transfer::Copy };
+                return Some((paths, kind));
+            }
+        }
+        None
+    }
+
     pub fn clear(_owner: isize) -> anyhow::Result<()> {
         *files() = None;
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        clear_desktop_clipboard();
         Ok(())
     }
     pub fn sequence() -> u32 { SEQUENCE.load(std::sync::atomic::Ordering::Relaxed) }
     pub fn set_files(_owner: isize, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
         *files() = (!paths.is_empty()).then(|| (paths.to_vec(), kind));
         SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if paths.is_empty() {
+            clear_desktop_clipboard();
+        } else {
+            let uri_list = format_uri_list(paths);
+            write_clipboard_bytes("text/uri-list", uri_list.as_bytes());
+        }
         Ok(())
     }
-    /// Nothing to hand to the desktop's clipboard on exit: the copied files stay in this process.
     pub fn flush_on_exit() {}
     pub fn has_files() -> bool { files().is_some() }
     pub fn can_paste() -> bool { has_files() }
-    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> { Ok(files().clone()) }
+    pub fn get_files(_owner: isize) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>> {
+        if let Some(local) = files().clone() {
+            return Ok(Some(local));
+        }
+        Ok(read_desktop_files())
+    }
     pub fn get_content(_owner: isize) -> anyhow::Result<Option<Content>> { Ok(None) }
     pub fn set_image(_owner: isize, _w: u32, _h: u32, _rgba: &[u8], _png: &[u8]) -> anyhow::Result<()> { Ok(()) }
 
@@ -714,6 +891,20 @@ pub mod clipboard {
             set_files(0, &[PathBuf::from("/a")], Transfer::Copy).unwrap();
             clear(0).unwrap();
             assert_eq!(get_files(0).unwrap(), None);
+        }
+
+        #[test]
+        fn uri_list_and_gnome_copied_files_round_trip() {
+            let paths = vec![PathBuf::from("/home/user/my file.txt"), PathBuf::from("/tmp/100%#ok?.png")];
+            let uri_list = format_uri_list(&paths);
+            assert_eq!(uri_list, "file:///home/user/my%20file.txt\r\nfile:///tmp/100%25%23ok%3F.png\r\n");
+            assert_eq!(parse_uri_list(&format!("# comment\r\n{uri_list}")), paths);
+
+            let gnome_cut = format_gnome_copied_files(&paths, Transfer::Move);
+            assert_eq!(parse_gnome_copied_files(&gnome_cut), Some((paths.clone(), Transfer::Move)));
+            let gnome_copy = format_gnome_copied_files(&paths, Transfer::Copy);
+            assert_eq!(parse_gnome_copied_files(&gnome_copy), Some((paths, Transfer::Copy)));
+            assert_eq!(parse_gnome_copied_files("unknown\nfile:///a\n"), None);
         }
     }
 }

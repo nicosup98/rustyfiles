@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-const MSG_METHOD_CALL: u8 = 1;
+pub(crate) const MSG_METHOD_CALL: u8 = 1;
 const MSG_METHOD_RETURN: u8 = 2;
 const MSG_ERROR: u8 = 3;
-const MSG_SIGNAL: u8 = 4;
+pub(crate) const MSG_SIGNAL: u8 = 4;
 
 const HDR_PATH: u8 = 1;
 const HDR_INTERFACE: u8 = 2;
@@ -28,7 +28,7 @@ const HDR_DESTINATION: u8 = 6;
 const HDR_SENDER: u8 = 7;
 const HDR_SIGNATURE: u8 = 8;
 
-const FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
+pub(crate) const FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
 
 const MAX_HEADER_BYTES: usize = 1 << 20;
 const MAX_BODY_BYTES: usize = 16 << 20;
@@ -139,9 +139,24 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub(crate) fn i32(&mut self, v: i32) {
+        self.pad(4);
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub(crate) fn boolean(&mut self, v: bool) {
+        self.u32(u32::from(v));
+    }
+
     pub(crate) fn f64(&mut self, v: f64) {
         self.pad(8);
         self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub(crate) fn bytes(&mut self, raw: &[u8]) {
+        self.array(1, |w| {
+            w.buf.extend_from_slice(raw);
+        });
     }
 
     pub(crate) fn string(&mut self, s: &str) {
@@ -254,6 +269,14 @@ impl<'a> Reader<'a> {
         Self { buf, pos: 0, le }
     }
 
+    pub(crate) fn pos_unchecked(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) fn skip_to(&mut self, pos: usize) {
+        self.pos = pos.min(self.buf.len());
+    }
+
     pub(crate) fn pad(&mut self, align: usize) -> Option<()> {
         let rem = self.pos % align;
         if rem != 0 {
@@ -277,6 +300,18 @@ impl<'a> Reader<'a> {
         let bytes: [u8; 4] = self.buf.get(self.pos..self.pos + 4)?.try_into().ok()?;
         self.pos += 4;
         Some(if self.le { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    }
+
+    pub(crate) fn boolean(&mut self) -> Option<bool> {
+        Some(self.u32()? != 0)
+    }
+
+    pub(crate) fn byte_array(&mut self) -> Option<&'a [u8]> {
+        let byte_len = self.u32()? as usize;
+        let end = self.pos.checked_add(byte_len)?;
+        let slice = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
     }
 
     pub(crate) fn string(&mut self) -> Option<&'a str> {

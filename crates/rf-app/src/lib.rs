@@ -87,6 +87,7 @@ mod flyout;
 mod glass;
 #[cfg(windows)]
 mod clip_panel;
+mod klipper_panel;
 #[cfg(any(windows, test))]
 mod emoji_panel;
 #[cfg(windows)]
@@ -1881,8 +1882,9 @@ pub fn main() {
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
     let downloads_window = arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
+    let clipboard_window = arg.as_deref() == Some(klipper_panel::LAUNCH_ARG);
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
-    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none());
+    let arg = arg.filter(|_| !new_window && !downloads_window && !clipboard_window && hd_follow.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
     let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
@@ -2127,6 +2129,7 @@ pub fn main() {
         _ if pick.is_some() => format!("{}{}", picker::PICK_PREFIX, pick.as_deref().unwrap_or_default()),
         _ if new_window => rf_win::jumplist::NEW_WINDOW_ARG.to_string(),
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
+        _ if clipboard_window => klipper_panel::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
@@ -2258,6 +2261,9 @@ pub fn main() {
     if downloads_window {
         let _ = ipc_tx.unbounded_send(downloads_view::LAUNCH_ARG.to_string());
     }
+    if clipboard_window {
+        let _ = ipc_tx.unbounded_send(klipper_panel::LAUNCH_ARG.to_string());
+    }
     if let Some(rx) = shell_select {
         let tx = ipc_tx.clone();
         std::thread::spawn(move || {
@@ -2305,6 +2311,18 @@ pub fn main() {
                     let _ = tx.unbounded_send(format!("{}{joined}", workspace::PROPERTIES_PREFIX));
                 }
             }
+        });
+        // Optional xdg-desktop-portal FileChooser backend (active only when installed or forced).
+        rf_win::portal::start();
+        // Optional KRunner D-Bus plugin (active only when installed or forced).
+        let kr_tx = ipc_tx.clone();
+        rf_win::krunner::start(move |path| {
+            let msg = if path.is_dir() {
+                path.to_string_lossy().into_owned()
+            } else {
+                format!("{}{}", workspace::SELECT_PREFIX, path.display())
+            };
+            let _ = kr_tx.unbounded_send(msg);
         });
     }
 

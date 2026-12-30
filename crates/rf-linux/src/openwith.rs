@@ -772,7 +772,7 @@ fn unescaped(value: &str) -> String {
 
 /// A program's icon as a 32 px BGRA picture: a path, or a theme name looked up in the hicolor theme and in
 /// pixmaps. Only PNGs are read (an icon that is only an SVG shows the menu's own program icon).
-fn find_icon(icon: &str, data: &[PathBuf]) -> Option<ShellIcon> {
+pub(crate) fn find_icon(icon: &str, data: &[PathBuf]) -> Option<ShellIcon> {
     if icon.is_empty() {
         return None;
     }
